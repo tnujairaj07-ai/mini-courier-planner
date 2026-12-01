@@ -3,7 +3,7 @@
 **Course:** Design & Analysis of Algorithms (ETCCDA302)
 **University:** K.R. Mangalam University, Gurugram, Haryana
 **Faculty:** Dr. Shweta Agarwal
-**Student:** Tanuj [add surname] | **Roll No.:** [fill in]
+**Student:** Tanuj | **Roll No.:** [2501730312]
 
 ## Project Overview
 
