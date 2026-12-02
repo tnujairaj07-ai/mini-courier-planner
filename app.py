@@ -58,6 +58,15 @@ def next_parcel_id(db):
         i += 1
     return f"P{i}"
 
+def pick_place(typed, picked):
+    """Typed name wins; otherwise use the dropdown choice."""
+    return typed.strip() or picked
+
+
+def ensure_place(db, name):
+    """Create the place if it does not exist yet."""
+    if name not in db["locations"]:
+        db["locations"].append(name)
 
 # ---------- state helpers ----------
 def init_state():
@@ -86,12 +95,14 @@ def draw_graph(db, result=None):
            for i, loc in enumerate(locs)}
     route_edges, stops = set(), set()
     if result:
-        for a, b, d, path in result["legs"]:
-            stops.add(b)
+        for leg in result["legs"]:
+            stops.add(leg["target"])
+            path = leg["path"]
             for x, y in zip(path, path[1:]):
                 route_edges.add(frozenset((x, y)))
 
-    fig, ax = plt.subplots(figsize=(6, 5))
+    size = max(5, min(12, 3.5 + n * 0.45))
+    fig, ax = plt.subplots(figsize=(size, size * 0.85))
     for u, v, km in db["roads"]:
         hot = frozenset((u, v)) in route_edges
         (x1, y1), (x2, y2) = pos[u], pos[v]
@@ -125,14 +136,15 @@ def route_steps(db, r):
     if depot in by_stop:
         start += f" (deliver {', '.join(by_stop[depot])} here)"
     steps, n = [start], 0
-    for a, b, d, path in r["legs"]:
+    for leg in r["legs"]:
+        target, d, path = leg["target"], leg["distance"], leg["path"]
         via = " → ".join(path)
-        if b == depot:
+        if target == depot:
             steps.append(f"Return to **{depot}** - {d:g} km, via {via}")
         else:
             n += 1
-            steps.append(f"Stop {n}: go to **{b}** - {d:g} km, via {via}. "
-                         f"Deliver {', '.join(by_stop[b])}")
+            steps.append(f"Stop {n}: go to **{target}** - {d:g} km, via {via}. "
+                         f"Deliver {', '.join(by_stop[target])}")
     return steps
 
 
@@ -185,7 +197,7 @@ def show_result(db, r):
         st.dataframe(r["ordered"], hide_index=True)
         st.write("**Shortest distance from the depot to each place (km):**")
         st.dataframe([{"Place": k, "Distance": "unreachable" if math.isinf(v) else f"{v:g}"}
-                      for k, v in sorted(r["dd"].items())], hide_index=True)
+                      for k, v in sorted(r["depot_distances"].items())], hide_index=True)
         st.write("**Time taken by each step:**")
         st.dataframe([{"Step": k.replace("_ms", "").replace("_", " ").title(),
                        "Time (ms)": round(v, 4)} for k, v in r["timings"].items()], hide_index=True)
@@ -251,23 +263,31 @@ tab_parcels, tab_map, tab_plan = st.tabs(["1️⃣ Parcels", "2️⃣ Places & r
 with tab_parcels:
     st.subheader("Add a parcel")
     with st.form("add_parcel", clear_on_submit=True):
-        c1, c2, c3, c4, c5 = st.columns(5)
+        c1, c2, c3, c4, c5, c6 = st.columns(6)
         pid = c1.text_input("Parcel ID (optional)", help="Leave empty for an automatic ID")
-        dest = c2.selectbox("Deliver to", db["locations"])
-        weight = c3.number_input("Weight (kg)", min_value=1, step=1, value=1)
-        prio = c4.number_input("Importance (0-100)", min_value=0, max_value=100, step=1, value=50,
+        dest_pick = c2.selectbox("Deliver to (pick)", db["locations"])
+        dest_new = c3.text_input("...or type a new place",
+                                 help="Type any name, e.g. E, F, Sector 9. It is created automatically.")
+        weight = c4.number_input("Weight (kg)", min_value=1, step=1, value=1)
+        prio = c5.number_input("Importance (0-100)", min_value=0, max_value=100, step=1, value=50,
                                help="Higher = more important")
-        day = c5.number_input("Deliver by day", min_value=0, step=1, value=1,
+        day = c6.number_input("Deliver by day", min_value=0, step=1, value=1,
                               help="Smaller = earlier deadline")
         submitted = st.form_submit_button("➕ Add parcel")
     if submitted:
         pid = pid.strip() or next_parcel_id(db)
+        dest = pick_place(dest_new, dest_pick)
         if pid in {p["id"] for p in db["parcels"]}:
             st.error(f"A parcel called {pid} already exists. Use a different ID.")
         else:
+            is_new = dest not in db["locations"]
+            ensure_place(db, dest)
             db["parcels"].append({"id": pid, "destination": dest, "weight": int(weight),
                                   "priority": int(prio), "deadline": int(day)})
-            done(f"Parcel {pid} added.")
+            msg = f"Parcel {pid} added."
+            if is_new:
+                msg += f" New place {dest} created - connect it with a road in tab 2."
+            done(msg)
 
     st.subheader(f"Current parcels ({len(db['parcels'])})")
     if db["parcels"]:
@@ -283,30 +303,45 @@ with tab_parcels:
 with tab_map:
     left_col, right_col = st.columns(2)
     with left_col:
-        st.subheader("Add a place")
+        st.subheader("Add places")
         with st.form("add_place", clear_on_submit=True):
-            name = st.text_input("Place name (e.g. Sector 14)")
-            ok_place = st.form_submit_button("➕ Add place")
+            names = st.text_input("Place name(s), separated by commas",
+                                  help="Example: E, F, G, H")
+            ok_place = st.form_submit_button("➕ Add place(s)")
         if ok_place:
-            name = name.strip()
-            if not name:
-                st.error("Please type a name.")
-            elif name in db["locations"]:
-                st.error(f"{name} already exists.")
+            wanted = []
+            for n_ in names.split(","):
+                n_ = n_.strip()
+                if n_ and n_ not in wanted:
+                    wanted.append(n_)
+            if not wanted:
+                st.error("Please type at least one name.")
             else:
-                db["locations"].append(name)
-                done(f"Place {name} added. Now connect it with a road.")
+                new = [x for x in wanted if x not in db["locations"]]
+                for x in new:
+                    ensure_place(db, x)
+                if new:
+                    done("Added: " + ", ".join(new) + ". Now connect them with roads.")
+                else:
+                    st.error("These places already exist.")
 
         st.subheader("Add or update a road")
         with st.form("add_road", clear_on_submit=True):
-            a = st.selectbox("From", db["locations"], key="road_from")
-            b = st.selectbox("To", db["locations"], key="road_to")
+            r1, r2 = st.columns(2)
+            a_pick = r1.selectbox("From (pick)", db["locations"], key="road_from")
+            a_new = r1.text_input("...or type a new place", key="road_from_new")
+            b_pick = r2.selectbox("To (pick)", db["locations"], key="road_to")
+            b_new = r2.text_input("...or type a new place", key="road_to_new")
             km = st.number_input("Distance (km)", min_value=0.1, step=0.5, value=1.0)
             ok_road = st.form_submit_button("➕ Save road")
         if ok_road:
+            a = pick_place(a_new, a_pick)
+            b = pick_place(b_new, b_pick)
             if a == b:
                 st.error("Choose two different places.")
             else:
+                ensure_place(db, a)
+                ensure_place(db, b)
                 for road in db["roads"]:
                     if {road[0], road[1]} == {a, b}:
                         road[2] = float(km)
